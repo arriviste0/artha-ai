@@ -19,6 +19,8 @@ import {
   Shield,
   Unlink,
   CheckCheck,
+  Undo2,
+  Redo2,
 } from "lucide-react"
 import {
   Dialog,
@@ -58,13 +60,31 @@ interface SyncStatusResponse {
   webhookToken?: string
 }
 
+interface SyncBatchSummary {
+  batchId: string
+  source: "email_sync" | "sms_sync"
+  syncedCount: number
+  at: string
+  undoneAt?: string
+}
+
+interface SyncHistoryResponse {
+  canUndo: boolean
+  canRedo: boolean
+  undoCount: number
+  redoCount: number
+  latestUndo: SyncBatchSummary | null
+  latestRedo: SyncBatchSummary | null
+}
+
 interface SyncMailResult {
   syncedCount: number
   skippedCount: number
   unparseableCount: number
-  needsReviewCount?: number
   noEmailsFound: boolean
   syncedFromLatest?: boolean
+  batchId?: string
+  isUndone?: boolean
   transactions?: Array<{
     _id: string
     merchant?: string
@@ -104,12 +124,11 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
   const [showRedirectGuide, setShowRedirectGuide] = useState(false)
   const [isSigningInGoogle, setIsSigningInGoogle] = useState(false)
 
-  // Custom webhook base URL (e.g. tunnel or domain for iOS access)
-  const [customBaseUrl, setCustomBaseUrl] = useState("")
-
   // Result state
   const [syncResult, setSyncResult] = useState<SyncMailResult | null>(null)
   const [isDisconnecting, setIsDisconnecting] = useState(false)
+  const [isUndoing, setIsUndoing] = useState(false)
+  const [isRedoing, setIsRedoing] = useState(false)
 
   // Fetch Gmail connection status
   const { data: status, isLoading: isStatusLoading, refetch: refetchStatus } = useQuery<SyncStatusResponse>({
@@ -117,6 +136,17 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
     queryFn: async () => {
       const res = await fetch("/api/sync/gmail/status")
       if (!res.ok) throw new Error("Failed to check sync status")
+      return res.json()
+    },
+    enabled: open,
+  })
+
+  // Fetch sync undo/redo history
+  const { data: syncHistory, refetch: refetchHistory } = useQuery<SyncHistoryResponse>({
+    queryKey: ["sync-history"],
+    queryFn: async () => {
+      const res = await fetch("/api/sync/history")
+      if (!res.ok) throw new Error("Failed to check sync history")
       return res.json()
     },
     enabled: open,
@@ -130,12 +160,9 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
       setSyncResult(null)
       setEmailText("")
       refetchStatus()
-      if (typeof window !== "undefined") {
-        const saved = localStorage.getItem("artha_custom_webhook_base")
-        if (saved) setCustomBaseUrl(saved)
-      }
+      refetchHistory()
     }
-  }, [open, refetchStatus])
+  }, [open, refetchStatus, refetchHistory])
 
   function handlePresetChange(preset: "latest" | "7d" | "30d" | "90d" | "all" | "custom") {
     setDatePreset(preset)
@@ -177,6 +204,93 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
     }
   }
 
+  function invalidateSyncQueries() {
+    qc.invalidateQueries({ queryKey: ["transactions"] })
+    qc.invalidateQueries({ queryKey: ["dashboard"] })
+    qc.invalidateQueries({ queryKey: ["dashboard-summary"] })
+    qc.invalidateQueries({ queryKey: ["budgets"] })
+    qc.invalidateQueries({ queryKey: ["accounts"] })
+    qc.invalidateQueries({ queryKey: ["sync-history"] })
+    qc.invalidateQueries({ queryKey: ["gmail-sync-status"] })
+  }
+
+  async function handleUndoSync() {
+    setIsUndoing(true)
+    try {
+      const res = await fetch("/api/sync/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+      const data = (await res.json()) as {
+        error?: string
+        undoneCount?: number
+        batchId?: string
+        history?: SyncHistoryResponse
+      }
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to undo sync")
+      }
+      if (data.history) {
+        qc.setQueryData(["sync-history"], data.history)
+      }
+      if (syncResult?.batchId && data.batchId === syncResult.batchId) {
+        setSyncResult((prev) => (prev ? { ...prev, isUndone: true } : prev))
+      }
+      invalidateSyncQueries()
+      const count = data.undoneCount ?? 0
+      toast.success(`Undid sync (${count} transaction${count === 1 ? "" : "s"} removed)`)
+      onSuccess?.()
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Failed to undo sync")
+    } finally {
+      setIsUndoing(false)
+    }
+  }
+
+  async function handleRedoSync() {
+    setIsRedoing(true)
+    try {
+      const res = await fetch("/api/sync/redo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+      const data = (await res.json()) as {
+        error?: string
+        redoneCount?: number
+        batchId?: string
+        transactions?: SyncMailResult["transactions"]
+        history?: SyncHistoryResponse
+      }
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to redo sync")
+      }
+      if (data.history) {
+        qc.setQueryData(["sync-history"], data.history)
+      }
+      if (syncResult?.batchId && data.batchId === syncResult.batchId) {
+        setSyncResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                isUndone: false,
+                transactions: data.transactions?.length ? data.transactions : prev.transactions,
+              }
+            : prev
+        )
+      }
+      invalidateSyncQueries()
+      const count = data.redoneCount ?? 0
+      toast.success(`Redid sync (${count} transaction${count === 1 ? "" : "s"} restored)`)
+      onSuccess?.()
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Failed to redo sync")
+    } finally {
+      setIsRedoing(false)
+    }
+  }
+
   async function handleSyncMail() {
     setStep("mail_syncing")
     try {
@@ -214,10 +328,7 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
         }
       } else {
         setStep("mail_success")
-        qc.invalidateQueries({ queryKey: ["transactions"] })
-        qc.invalidateQueries({ queryKey: ["dashboard-summary"] })
-        qc.invalidateQueries({ queryKey: ["budgets"] })
-        qc.invalidateQueries({ queryKey: ["accounts"] })
+        invalidateSyncQueries()
         toast.success(`Synced ${data.syncedCount} new transactions!`)
         onSuccess?.()
       }
@@ -250,15 +361,12 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
         syncedCount: data.syncedCount || 0,
         skippedCount: data.skippedCount || 0,
         unparseableCount: data.unparseableCount || 0,
-        needsReviewCount: data.needsReviewCount || 0,
         noEmailsFound: false,
+        batchId: data.batchId,
         transactions: data.transactions,
       })
 
-      qc.invalidateQueries({ queryKey: ["transactions"] })
-      qc.invalidateQueries({ queryKey: ["dashboard-summary"] })
-      qc.invalidateQueries({ queryKey: ["budgets"] })
-      qc.invalidateQueries({ queryKey: ["accounts"] })
+      invalidateSyncQueries()
 
       setStep("mail_success")
       toast.success(`Synced ${data.syncedCount || 0} transactions from email!`)
@@ -293,15 +401,12 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
         syncedCount: data.syncedCount || 0,
         skippedCount: data.skippedCount || 0,
         unparseableCount: data.unparseableCount || 0,
-        needsReviewCount: data.needsReviewCount || 0,
         noEmailsFound: false,
+        batchId: data.batchId,
         transactions: data.transactions,
       })
 
-      qc.invalidateQueries({ queryKey: ["transactions"] })
-      qc.invalidateQueries({ queryKey: ["dashboard-summary"] })
-      qc.invalidateQueries({ queryKey: ["budgets"] })
-      qc.invalidateQueries({ queryKey: ["accounts"] })
+      invalidateSyncQueries()
 
       setStep("sms_success")
       toast.success(`Synced ${data.syncedCount || 0} transactions from SMS!`)
@@ -317,10 +422,8 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
   const origin = typeof window !== "undefined" ? window.location.origin : ""
   const redirectUri = `${origin}/api/sync/gmail/callback`
   const secretToken = status?.webhookToken || "YOUR-SECRET"
-  const isLocalhost = Boolean(origin && (origin.includes("localhost") || origin.includes("127.0.0.1")))
-  const activeBaseUrl = (customBaseUrl.trim() || origin).replace(/\/+$/, "")
-  const smsEndpointUrl = `${activeBaseUrl}/api/sync/sms`
-  const webhookUrl = `${activeBaseUrl}/api/sync/sms?token=${secretToken}`
+  const smsEndpointUrl = `${origin}/api/sync/sms`
+  const webhookUrl = `${origin}/api/sync/sms?token=${secretToken}`
 
   const appleShortcutsPrompt = `When I receive a message containing "debited", get the current date, format it as ISO 8601, and send a POST request to ${smsEndpointUrl} with a JSON body that has two fields: "text" set to the message content, and "date" set to the formatted date. Add a header "x-secret" with the value ${secretToken}. Run automatically without asking and don't notify me.`
 
@@ -377,10 +480,73 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">
                 {step === "paste_email"
-                  ? "Paste raw email alert text from HDFC or any Indian bank to import transactions"
-                  : "Automatically import HDFC & Indian bank debit/credit alerts with zero duplicates"}
+                  ? "Paste raw email alert text from HDFC, Indian banks, or credit/debit cards (vouchers & coupons are skipped)"
+                  : "Import bank, credit card & debit card alerts automatically — OTPs, vouchers & coupons are skipped"}
               </DialogDescription>
             </div>
+          </div>
+        </div>
+
+        {/* Undo / Redo Bar */}
+        <div className="px-6 py-2.5 bg-muted/30 border-b flex items-center justify-between gap-2 text-xs">
+          <span className="text-muted-foreground truncate">
+            {syncHistory?.latestUndo
+              ? `Last sync: ${syncHistory.latestUndo.syncedCount} txn${syncHistory.latestUndo.syncedCount === 1 ? "" : "s"}`
+              : syncHistory?.latestRedo
+              ? `Undone: ${syncHistory.latestRedo.syncedCount} txn${syncHistory.latestRedo.syncedCount === 1 ? "" : "s"} ready to redo`
+              : "No recent sync actions"}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs gap-1.5"
+              onClick={handleUndoSync}
+              disabled={!syncHistory?.canUndo || isUndoing || isRedoing || step === "mail_syncing"}
+              title={
+                syncHistory?.latestUndo
+                  ? `Undo last sync (${syncHistory.latestUndo.syncedCount} transactions)`
+                  : "Nothing to undo"
+              }
+            >
+              {isUndoing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Undo2 className="h-3.5 w-3.5" />
+              )}
+              Undo
+              {syncHistory?.latestUndo ? (
+                <span className="text-[10px] text-muted-foreground">
+                  ({syncHistory.latestUndo.syncedCount})
+                </span>
+              ) : null}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs gap-1.5"
+              onClick={handleRedoSync}
+              disabled={!syncHistory?.canRedo || isUndoing || isRedoing || step === "mail_syncing"}
+              title={
+                syncHistory?.latestRedo
+                  ? `Redo sync (${syncHistory.latestRedo.syncedCount} transactions)`
+                  : "Nothing to redo"
+              }
+            >
+              {isRedoing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Redo2 className="h-3.5 w-3.5" />
+              )}
+              Redo
+              {syncHistory?.latestRedo ? (
+                <span className="text-[10px] text-muted-foreground">
+                  ({syncHistory.latestRedo.syncedCount})
+                </span>
+              ) : null}
+            </Button>
           </div>
         </div>
 
@@ -752,34 +918,45 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
           {(step === "mail_success" || step === "sms_success") && syncResult && (
             <div className="space-y-4">
               <div className="text-center space-y-2 py-2">
-                <div className="h-12 w-12 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center">
-                  <CheckCircle2 className="h-6 w-6" />
+                <div
+                  className={`h-12 w-12 rounded-full mx-auto flex items-center justify-center ${
+                    syncResult.isUndone
+                      ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                      : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                  }`}
+                >
+                  {syncResult.isUndone ? (
+                    <Undo2 className="h-6 w-6" />
+                  ) : (
+                    <CheckCircle2 className="h-6 w-6" />
+                  )}
                 </div>
                 <p className="text-lg font-bold">
-                  Synced {syncResult.syncedCount} new transactions!
+                  {syncResult.isUndone
+                    ? "Sync undone!"
+                    : `Synced ${syncResult.syncedCount} new transactions!`}
                 </p>
-                <div className="flex items-center justify-center flex-wrap gap-2 text-xs">
+                {syncResult.isUndone && (
+                  <p className="text-xs text-muted-foreground">
+                    The {syncResult.syncedCount} synced transaction{syncResult.syncedCount === 1 ? "" : "s"} were removed. You can redo anytime.
+                  </p>
+                )}
+                <div className="flex items-center justify-center gap-2 text-xs">
                   {syncResult.skippedCount > 0 && (
                     <Badge variant="outline" className="text-muted-foreground">
                       {syncResult.skippedCount} duplicates skipped
                     </Badge>
                   )}
-                  {syncResult.needsReviewCount && syncResult.needsReviewCount > 0 ? (
-                    <Badge variant="outline" className="text-amber-600 border-amber-300 bg-amber-500/10 font-medium">
-                      {syncResult.needsReviewCount} items need review
-                    </Badge>
-                  ) : null}
                   {syncResult.unparseableCount > 0 && (
                     <Badge variant="outline" className="text-amber-600 border-amber-300">
-                      {syncResult.unparseableCount} unparseable items skipped
+                      {syncResult.unparseableCount} non-transaction / voucher items skipped
                     </Badge>
                   )}
                 </div>
               </div>
 
-
               {/* Transactions Preview List */}
-              {syncResult.transactions && syncResult.transactions.length > 0 && (
+              {!syncResult.isUndone && syncResult.transactions && syncResult.transactions.length > 0 && (
                 <div className="rounded-xl border max-h-52 overflow-y-auto divide-y bg-muted/20">
                   {syncResult.transactions.slice(0, 5).map((t) => (
                     <div key={t._id} className="p-2.5 flex items-center justify-between text-xs">
@@ -787,7 +964,9 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
                         <p className="font-medium">{t.merchant || t.description}</p>
                         <p className="text-[11px] text-muted-foreground">
                           {new Date(t.occurredAt).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
-                          {t.accountNumberMasked ? ` · A/C ${t.accountNumberMasked}` : ""}
+                          {" · "}
+                          {new Date(t.occurredAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true })}
+                          {t.accountNumberMasked ? ` · ${t.accountNumberMasked}` : ""}
                           {t.referenceNumber ? ` · Ref: ${t.referenceNumber}` : ""}
                         </p>
                       </div>
@@ -804,7 +983,25 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
                 </div>
               )}
 
-              {syncResult.transactions && syncResult.transactions.length > 0 ? (
+              {syncResult.isUndone ? (
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Button
+                    className="flex-1 gap-1.5"
+                    onClick={handleRedoSync}
+                    disabled={isRedoing || !syncHistory?.canRedo}
+                  >
+                    {isRedoing ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Redo2 className="h-4 w-4" />
+                    )}
+                    Redo Sync ({syncResult.syncedCount})
+                  </Button>
+                  <Button variant="outline" onClick={() => onOpenChange(false)}>
+                    Done
+                  </Button>
+                </div>
+              ) : syncResult.transactions && syncResult.transactions.length > 0 ? (
                 <div className="flex flex-col sm:flex-row gap-2">
                   <Button
                     className="flex-1 gap-1.5"
@@ -820,13 +1017,31 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
                           }),
                         })
                         if (!res.ok) throw new Error("Failed to confirm")
-                        const data = (await res.json()) as { confirmedCount?: number }
+                        const data = (await res.json()) as { confirmedCount?: number; undoId?: string }
                         toast.success(
-                          `Confirmed all ${data.confirmedCount || syncResult.transactions?.length} transaction categories!`
+                          `Confirmed all ${data.confirmedCount || syncResult.transactions?.length} transaction categories!`,
+                          {
+                            action: data.undoId
+                              ? {
+                                  label: "Undo",
+                                  onClick: async () => {
+                                    try {
+                                      await fetch("/api/payees/undo", {
+                                        method: "POST",
+                                        headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ undoId: data.undoId }),
+                                      })
+                                      invalidateSyncQueries()
+                                      toast.info("Category confirmation undone")
+                                    } catch {
+                                      toast.error("Failed to undo")
+                                    }
+                                  },
+                                }
+                              : undefined,
+                          }
                         )
-                        qc.invalidateQueries({ queryKey: ["transactions"] })
-                        qc.invalidateQueries({ queryKey: ["dashboard-summary"] })
-                        qc.invalidateQueries({ queryKey: ["budgets"] })
+                        invalidateSyncQueries()
                         onOpenChange(false)
                       } catch {
                         toast.error("Failed to confirm categories")
@@ -946,81 +1161,6 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
 
                 {/* iOS Shortcuts Automation */}
                 <TabsContent value="ios" className="space-y-3 mt-3">
-                  {/* Localhost Warning Banner */}
-                  {isLocalhost && !customBaseUrl.trim() && (
-                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-2 text-xs">
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
-                        <div className="space-y-1">
-                          <p className="font-semibold text-amber-500">iPhone cannot connect to &ldquo;localhost&rdquo;</p>
-                          <p className="text-muted-foreground text-[11px] leading-relaxed">
-                            On your iPhone, <code>localhost</code> points to the phone itself. That is why iOS says <em>&ldquo;Could not connect to the server&rdquo;</em>.
-                          </p>
-                          <div className="pt-1 space-y-1 text-muted-foreground text-[11px]">
-                            <p className="font-medium text-foreground">How to fix in 10 seconds:</p>
-                            <ol className="list-decimal list-inside space-y-1 pl-0.5">
-                              <li>
-                                Run this command in your computer terminal:
-                                <div className="mt-1 flex items-center justify-between font-mono text-[10px] bg-background/80 p-1.5 rounded border border-amber-500/20">
-                                  <span>npx localtunnel --port 3000</span>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="h-5 px-1.5 text-[10px]"
-                                    onClick={() => {
-                                      navigator.clipboard.writeText("npx localtunnel --port 3000")
-                                      toast.success("Command copied!")
-                                    }}
-                                  >
-                                    <Copy className="h-2.5 w-2.5" />
-                                  </Button>
-                                </div>
-                              </li>
-                              <li>Copy the generated <code>https://...</code> URL and paste it below.</li>
-                            </ol>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Custom URL / Tunnel input */}
-                  <div className="space-y-1.5 rounded-xl border p-3 bg-muted/20">
-                    <div className="flex items-center justify-between">
-                      <Label className="text-xs font-medium">Public / Tunnel URL for iPhone</Label>
-                      {customBaseUrl && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCustomBaseUrl("")
-                            if (typeof window !== "undefined") {
-                              localStorage.removeItem("artha_custom_webhook_base")
-                            }
-                          }}
-                          className="text-[10px] text-muted-foreground hover:text-foreground underline"
-                        >
-                          Reset to localhost
-                        </button>
-                      )}
-                    </div>
-                    <Input
-                      type="url"
-                      placeholder="e.g. https://xyz.loca.lt or http://192.168.1.2:3000"
-                      value={customBaseUrl}
-                      onChange={(e) => {
-                        setCustomBaseUrl(e.target.value)
-                        if (typeof window !== "undefined") {
-                          localStorage.setItem("artha_custom_webhook_base", e.target.value)
-                        }
-                      }}
-                      className="h-7 text-xs font-mono"
-                    />
-                    <p className="text-[10px] text-muted-foreground">
-                      Paste your tunnel URL or LAN IP so your iOS Shortcut connects from anywhere.
-                    </p>
-                  </div>
-
                   <div className="rounded-xl border p-3.5 bg-muted/30 space-y-3 text-xs">
                     <div>
                       <p className="font-semibold text-foreground flex items-center gap-1.5">
@@ -1154,18 +1294,6 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
                         </Button>
                       </div>
                     </div>
-                  </div>
-
-                  <div className="pt-1 flex items-center justify-between">
-                    <a
-                      href={`${smsEndpointUrl}?token=${secretToken}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[11px] text-primary hover:underline flex items-center gap-1"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      Test webhook in browser (should return status: ok)
-                    </a>
                   </div>
                 </TabsContent>
               </Tabs>

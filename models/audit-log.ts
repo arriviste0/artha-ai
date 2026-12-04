@@ -1,10 +1,20 @@
 import mongoose, { Schema, type Document, type Model } from "mongoose"
 
+export type AuditAction =
+  | "create"
+  | "update"
+  | "delete"
+  | "bulk_recategorize"
+  | "bulk_recategorize_undone"
+  | "sync_batch"
+  | "sync_batch_undone"
+  | "sync_batch_cleared"
+
 export interface IAuditLog extends Document {
   userId: mongoose.Types.ObjectId
   entity: string
   entityId: mongoose.Types.ObjectId | string
-  action: "create" | "update" | "delete" | "bulk_recategorize" | "bulk_recategorize_undone"
+  action: AuditAction
   before?: Record<string, unknown>
   after?: Record<string, unknown>
   at: Date
@@ -17,7 +27,16 @@ const AuditLogSchema = new Schema<IAuditLog>(
     entityId: { type: Schema.Types.Mixed, required: true },
     action: {
       type: String,
-      enum: ["create", "update", "delete", "bulk_recategorize", "bulk_recategorize_undone"],
+      enum: [
+        "create",
+        "update",
+        "delete",
+        "bulk_recategorize",
+        "bulk_recategorize_undone",
+        "sync_batch",
+        "sync_batch_undone",
+        "sync_batch_cleared",
+      ],
       required: true,
     },
     before: { type: Schema.Types.Mixed },

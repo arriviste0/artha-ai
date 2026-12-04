@@ -151,7 +151,7 @@ export default function TransactionsPage() {
         </div>
       )}
 
-      {(transactions.length > 0 || Object.keys(filters).length > 2) && (
+      {(total > 0 || accounts.length > 0 || Object.keys(filters).length > 2) && (
         <TransactionFilters
           filters={filters}
           accounts={accounts}
@@ -160,21 +160,30 @@ export default function TransactionsPage() {
         />
       )}
 
-      {!isLoading && transactions.length === 0 && Object.keys(filters).length <= 2 ? (
-        <EmptyState
-          icon={ArrowLeftRight}
-          title="No transactions yet"
-          description={
-            accounts.length === 0
-              ? "Add an account first, then record your transactions here."
-              : "Add transactions manually or upload a bank statement to get started."
-          }
-          action={
-            accounts.length === 0
-              ? { label: "Add an account", href: "/accounts" }
-              : { label: "Add transaction", onClick: () => setAddOpen(true) }
-          }
-        />
+      {!isLoading && transactions.length === 0 ? (
+        Object.keys(filters).length > 2 || Boolean(filters.search || filters.category || filters.accountId || filters.from || filters.to || filters.timeOfDay || (filters.period && filters.period !== "all_time")) ? (
+          <EmptyState
+            icon={ArrowLeftRight}
+            title="No matching transactions found"
+            description="Try adjusting your search query, time period, or time of day filter."
+            action={{ label: "Clear all filters", onClick: () => setFilters(DEFAULT_FILTERS) }}
+          />
+        ) : (
+          <EmptyState
+            icon={ArrowLeftRight}
+            title="No transactions yet"
+            description={
+              accounts.length === 0
+                ? "Add an account first, then record your transactions here."
+                : "Add transactions manually or upload a bank statement to get started."
+            }
+            action={
+              accounts.length === 0
+                ? { label: "Add an account", href: "/accounts" }
+                : { label: "Add transaction", onClick: () => setAddOpen(true) }
+            }
+          />
+        )
       ) : (
         <TransactionTable
           transactions={transactions}

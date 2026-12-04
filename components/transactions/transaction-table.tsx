@@ -232,7 +232,7 @@ export function TransactionTable({ transactions, total, page, limit, isLoading, 
                   onChange={handleSelectAll}
                 />
               </th>
-              <th className="text-left px-4 py-3 font-medium text-muted-foreground">Date</th>
+              <th className="text-left px-4 py-3 font-medium text-muted-foreground">Date &amp; Time</th>
               <th className="hidden text-left px-4 py-3 font-medium text-muted-foreground sm:table-cell">Description</th>
               <th className="text-left px-4 py-3 font-medium text-muted-foreground hidden md:table-cell">Category</th>
               <th className="text-right px-4 py-3 font-medium text-muted-foreground">Amount</th>
@@ -264,11 +264,18 @@ export function TransactionTable({ transactions, total, page, limit, isLoading, 
                       }}
                     />
                   </td>
-                  <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
-                    <span className="hidden sm:inline">
-                      {date.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
-                    </span>
-                    <span className="sm:hidden">{date.getDate()}/{date.getMonth() + 1}</span>
+                  <td className="px-4 py-3 whitespace-nowrap">
+                    <div className="flex flex-col">
+                      <span className="font-medium text-foreground text-xs sm:text-sm">
+                        {date.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        {date.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true })}
+                      </span>
+                      <span className="text-xs text-muted-foreground truncate max-w-[140px] sm:hidden font-normal pt-0.5">
+                        {txn.merchant || txn.description}
+                      </span>
+                    </div>
                   </td>
                   <td className="hidden px-4 py-3 sm:table-cell">
                     <div className="flex items-center gap-2 min-w-0">

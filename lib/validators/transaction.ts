@@ -13,9 +13,6 @@ export const createTransactionSchema = z.object({
   goalId: z.string().optional(),
   budgetId: z.string().optional(),
   payeeKey: z.string().optional(),
-  subtype: z.string().optional(),
-  cardLast4: z.string().optional(),
-  linkedTransactionId: z.string().optional(),
   applyToPast: z.boolean().optional(),
 })
 
@@ -26,12 +23,14 @@ export const updateTransactionSchema = createTransactionSchema
   })
 
 export const transactionFiltersSchema = z.object({
-  from: z.string().datetime().optional(),
-  to: z.string().datetime().optional(),
+  from: z.string().optional(),
+  to: z.string().optional(),
   category: z.string().optional(),
   accountId: z.string().optional(),
   search: z.string().max(200).optional(),
   needsReview: z.boolean().optional(),
+  timeOfDay: z.enum(["all", "morning", "afternoon", "evening", "night"]).optional(),
+  sort: z.enum(["desc", "asc"]).optional(),
   page: z.number().int().min(1).default(1),
   limit: z.number().int().min(1).max(100).default(50),
 })

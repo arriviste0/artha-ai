@@ -21,14 +21,16 @@ export const GET = withAuth(async (req: NextRequest, { userId }) => {
     return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 })
   }
 
-  const { from, to, category, accountId, search, needsReview, page, limit } = parsed.data
+  const { from, to, category, accountId, search, needsReview, timeOfDay, sort, page, limit } = parsed.data
   const skip = (page - 1) * limit
 
   const filter: Record<string, unknown> = { userId }
   if (from || to) {
+    const fromDate = from ? new Date(from) : null
+    const toDate = to ? new Date(to) : null
     filter.occurredAt = {
-      ...(from ? { $gte: new Date(from) } : {}),
-      ...(to ? { $lte: new Date(to) } : {}),
+      ...(fromDate && !isNaN(fromDate.getTime()) ? { $gte: fromDate } : {}),
+      ...(toDate && !isNaN(toDate.getTime()) ? { $lte: toDate } : {}),
     }
   }
   if (category) filter.category = category
@@ -39,7 +41,7 @@ export const GET = withAuth(async (req: NextRequest, { userId }) => {
   const aggFilter: Record<string, unknown> = {
     userId: new mongoose.Types.ObjectId(userId),
   }
-  if (from || to) {
+  if (filter.occurredAt) {
     aggFilter.occurredAt = filter.occurredAt
   }
   if (category) aggFilter.category = category
@@ -49,9 +51,29 @@ export const GET = withAuth(async (req: NextRequest, { userId }) => {
   if (needsReview !== undefined) aggFilter.needsReview = needsReview
   if (search) aggFilter.description = filter.description
 
+  if (timeOfDay && timeOfDay !== "all") {
+    const hourExpr = { $hour: { date: "$occurredAt", timezone: "+05:30" } }
+    let cond: Record<string, unknown> | undefined
+    if (timeOfDay === "morning") {
+      cond = { $and: [{ $gte: [hourExpr, 6] }, { $lt: [hourExpr, 12] }] }
+    } else if (timeOfDay === "afternoon") {
+      cond = { $and: [{ $gte: [hourExpr, 12] }, { $lt: [hourExpr, 17] }] }
+    } else if (timeOfDay === "evening") {
+      cond = { $and: [{ $gte: [hourExpr, 17] }, { $lt: [hourExpr, 21] }] }
+    } else if (timeOfDay === "night") {
+      cond = { $or: [{ $gte: [hourExpr, 21] }, { $lt: [hourExpr, 6] }] }
+    }
+    if (cond) {
+      filter.$expr = cond
+      aggFilter.$expr = cond
+    }
+  }
+
+  const sortDirection = sort === "asc" ? 1 : -1
+
   await connectDB()
   const [transactions, total, statsAgg] = await Promise.all([
-    Transaction.find(filter).sort({ occurredAt: -1 }).skip(skip).limit(limit).lean(),
+    Transaction.find(filter).sort({ occurredAt: sortDirection }).skip(skip).limit(limit).lean(),
     Transaction.countDocuments(filter),
     Transaction.aggregate([
       { $match: aggFilter },

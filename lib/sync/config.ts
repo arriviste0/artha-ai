@@ -26,6 +26,8 @@ export const BANK_CONFIGS: BankSenderConfig[] = [
       "instaalerts@hdfcbank.net",
       "alert@hdfcbank.net",
       "hdfcbankalerts@hdfcbank.net",
+      "creditcards@hdfcbank.net",
+      "cards@hdfcbank.net",
       "alerts@hdfcbank.com",
       "instaalerts@hdfcbank.com",
       "hdfcbankalerts@hdfcbank.com",
@@ -37,20 +39,42 @@ export const BANK_CONFIGS: BankSenderConfig[] = [
   {
     bankId: "icici",
     bankName: "ICICI Bank",
-    emailSenders: ["alerts@icicibank.com", "bankingalerts@icicibank.com"],
-    smsHeaders: ["ICICIB", "ICICIT", "ICICIP", "ICICIA"],
+    emailSenders: [
+      "alerts@icicibank.com",
+      "bankingalerts@icicibank.com",
+      "credit_cards@icicibank.com",
+      "creditcards@icicibank.com",
+    ],
+    smsHeaders: ["ICICIB", "ICICIT", "ICICIP", "ICICIA", "ICICIC"],
   },
   {
     bankId: "sbi",
     bankName: "State Bank of India",
-    emailSenders: ["alerts@sbi.co.in", "cbalert@sbi.co.in"],
-    smsHeaders: ["SBIINB", "SBIPSG", "SBISMS", "ATMSBI"],
+    emailSenders: [
+      "alerts@sbi.co.in",
+      "cbalert@sbi.co.in",
+      "alerts@sbicard.com",
+      "noreply@sbicard.com",
+      "onlinesbicard@sbicard.com",
+    ],
+    smsHeaders: ["SBIINB", "SBIPSG", "SBISMS", "ATMSBI", "SBICRD", "SBICARD"],
   },
   {
     bankId: "axis",
     bankName: "Axis Bank",
-    emailSenders: ["alerts@axisbank.com"],
-    smsHeaders: ["AXISBK", "AXISBN", "AXISTX"],
+    emailSenders: ["alerts@axisbank.com", "creditcard.alerts@axisbank.com"],
+    smsHeaders: ["AXISBK", "AXISBN", "AXISTX", "AXISCC"],
+  },
+  {
+    bankId: "kotak",
+    bankName: "Kotak Mahindra Bank",
+    emailSenders: [
+      "alerts@kotak.com",
+      "bankalerts@kotak.com",
+      "kotakbank@kotak.com",
+      "creditcard@kotak.com",
+    ],
+    smsHeaders: ["KOTAKB", "KOTAKC", "KMBLBK"],
   },
   {
     bankId: "pnb",
@@ -134,44 +158,37 @@ export function getAllSmsHeaders(): string[] {
   return BANK_CONFIGS.flatMap((b) => b.smsHeaders)
 }
 
-import {
-  BANK_ALERT_TYPES,
-  NON_TRANSACTION_IGNORE_PATTERNS,
-  isIgnoredNonTransaction,
-} from "./card-bill-config"
-
-export { BANK_ALERT_TYPES, NON_TRANSACTION_IGNORE_PATTERNS, isIgnoredNonTransaction }
-
 /**
  * Common bank transaction keywords to catch alert emails from ANY Indian bank.
- * Driven directly by the editable BANK_ALERT_TYPES configuration (including
- * credit card bill payments, card spend, UPI, netbanking, etc.).
  */
-export const TRANSACTION_SEARCH_KEYWORDS: string[] = Array.from(
-  new Set([
-    ...BANK_ALERT_TYPES.flatMap((t) => t.keywords),
-    '"debited from"',
-    '"credited to"',
-    '"spent on"',
-    '"is debited"',
-    '"is credited"',
-    '"has been debited"',
-    '"has been credited"',
-    '"account ending"',
-    '"Credit Card ending"',
-    '"Credit Card"',
-    '"Amount received:"',
-    '"New Deposit Alert"',
-    '"payment was made using your Credit Card"',
-    '"BILLPAY"',
-    '"BillPay"',
-    '"card ending"',
-    '"VPA"',
-    '"UPI Ref"',
-    '"InstaAlerts"',
-    '"transaction reference"',
-  ])
-)
+/**
+ * Common bank transaction keywords to catch alert emails from ANY Indian bank.
+ */
+export const TRANSACTION_SEARCH_KEYWORDS = [
+  '"debited from"',
+  '"credited to"',
+  '"spent on"',
+  '"is debited"',
+  '"is credited"',
+  '"account ending"',
+  '"Credit Card"',
+  '"Debit Card"',
+  '"Card ending"',
+  '"spent using"',
+  '"used for"',
+  '"debited on"',
+  '"VPA"',
+  '"UPI Ref"',
+  '"InstaAlerts"',
+  '"transaction reference"',
+  '"transaction alert"',
+  '"credited in"',
+  '"received a credit"',
+  '"credited with"',
+  '"Deposit Alert"',
+  '"Account update"',
+  '"credited"',
+]
 
 /**
  * Build Gmail search query string for bank alert emails.
@@ -226,13 +243,59 @@ export function buildInvestmentGmailQuery(fromDate: Date): string {
 }
 
 /**
- * Strict Non-Transaction & OTP Detector
- * Ignores items that clearly are not transactions: OTPs, promos, balance-only messages.
+ * Strict OTP / Security Code Detector
+ * If a message matches ANY of these terms, it MUST BE DROPPED IMMEDIATELY.
  * Never store or log these messages.
  */
 export const OTP_DETECTION_REGEX =
   /\b(otp|one time password|verification code|secret code|login code|do not share|valid for \d+ (?:min|sec)|authorization code|pin code)\b/i
 
 export function isOtpMessage(text: string): boolean {
-  return OTP_DETECTION_REGEX.test(text) || isIgnoredNonTransaction(text)
+  return OTP_DETECTION_REGEX.test(text)
 }
+
+/**
+ * Non-Transaction / Failed Payment Detector
+ * Drops payment failure emails or notifications where no funds were actually transferred.
+ */
+export const NON_TRANSACTION_REGEX =
+  /\b(payment failed|transaction failed|payment unsuccessful|transaction declined|mandate failed|auto-debit failed|in case your money has been debited|total amount due|minimum amount due|payment due date|statement is generated)\b/i
+
+/**
+ * Voucher / Coupon / Promotional Offer Detector
+ * Skips emails and SMS alerts that are vouchers, coupons, promo codes, gift cards,
+ * reward point summaries, or promotional cashback offers rather than real money transactions.
+ */
+export const VOUCHER_COUPON_REGEX = new RegExp(
+  [
+    // Explicit voucher / coupon / promo / discount code terms
+    String.raw`\b(?:e-?voucher|gift\s*voucher|discount\s*voucher|shopping\s*voucher|cashback\s*voucher|brand\s*voucher|voucher\s*code|coupon\s*code|promo\s*code|discount\s*code|gift\s*code)\b`,
+    // Voucher / coupon combined with worth, credited, issued, unlocked, etc.
+    String.raw`\b(?:voucher|coupon)\s+(?:worth|of|for|code|credited|issued|unlocked|delivered|ready|valid|inside|waiting|applied)\b`,
+    // Monetary amount directly qualifying a voucher, coupon, or gift card
+    String.raw`(?:rs\.?|inr|₹)\s*[\d,]+(?:\.\d{1,2})?\s+(?:[a-z0-9&'-]+\s+){0,3}(?:voucher|coupon|gift\s*card|discount\s*code)\b`,
+    // Promotional action verbs targeting vouchers / coupons / gift cards / offers
+    String.raw`\b(?:unlock(?:ed)?|claim|win|won|avail|grab|enjoy|get|earn(?:ed)?|redeem)\s+(?:a\s+|an\s+|your\s+)?(?:complimentary\s+|free\s+|flat\s+|up\s*to\s*)?(?:(?:rs\.?|inr|₹)\s*[\d,]+(?:\.\d{1,2})?\s+)?(?:[a-z0-9&'-]+\s+){0,3}(?:voucher|coupon|gift\s*card|cashback\s*offer)\b`,
+    // Conditional spend-to-earn promo offers
+    String.raw`\bspend\s+(?:rs\.?|inr|₹)?\s*[\d,]+(?:\.\d{1,2})?\s+(?:or\s+more\s+)?(?:and|to)\s+(?:get|earn|unlock|win|avail|receive)\b`,
+    // Flat/percentage off promotional discounts or explicit promo code usage
+    String.raw`\b(?:flat|up\s*to)\s+(?:rs\.?|inr|₹)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:%|off|discount)\b`,
+    String.raw`\b(?:use|apply|enter)\s+(?:promo\s+|coupon\s+|voucher\s+)?code\b`,
+    // Reward points alerts (not currency debits/credits)
+    String.raw`\breward\s+points?\s+(?:earned|credited|redeemed|expiring|balance|summary)\b`,
+  ].join("|"),
+  "i"
+)
+
+export function isVoucherOrCouponAlert(text: string): boolean {
+  if (!text) return false
+  if (VOUCHER_COUPON_REGEX.test(text)) return true
+  // Also catch any direct "voucher" or "coupon" mention in the alert header/lead (before marketing footers)
+  const lead = text.slice(0, 350)
+  return /\b(voucher|e-?voucher|coupon)\b/i.test(lead)
+}
+
+export function isNonTransactionAlert(text: string): boolean {
+  return NON_TRANSACTION_REGEX.test(text) || isVoucherOrCouponAlert(text)
+}
+

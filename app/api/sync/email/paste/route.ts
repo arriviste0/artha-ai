@@ -1,12 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { withAuth } from "@/lib/with-auth"
 import { connectDB } from "@/lib/db"
-import Account from "@/models/account"
-import Transaction from "@/models/transaction"
 import { parseTransactionAlert } from "@/lib/sync/parser"
 import { deduplicateTransactions } from "@/lib/sync/dedupe"
-import { linkMatchingCardBillPaymentsInDB } from "@/lib/sync/card-bill-detector"
-import mongoose from "mongoose"
+import { persistSyncedTransactions } from "@/lib/sync/persist"
 
 export const POST = withAuth(async (req: NextRequest, { userId }) => {
   await connectDB()
@@ -64,82 +61,19 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     })
   }
 
-  // Account resolution
-  const userOid = new mongoose.Types.ObjectId(userId)
-  const userAccounts = await Account.find({ userId: userOid, isActive: true })
-
-  async function resolveAccount(accountLast4?: string, bankName?: string): Promise<mongoose.Types.ObjectId> {
-    if (accountLast4 && userAccounts.length > 0) {
-      const matched = userAccounts.find(
-        (a) => a.accountNumberMasked && a.accountNumberMasked.endsWith(accountLast4)
-      )
-      if (matched) return matched._id as mongoose.Types.ObjectId
-    }
-
-    if (userAccounts.length > 0) {
-      return userAccounts[0]._id as mongoose.Types.ObjectId
-    }
-
-    const newAcc = await Account.create({
-      userId: userOid,
-      name: `${bankName || "HDFC Bank"} (••${accountLast4 || "0000"})`,
-      type: "savings",
-      institution: bankName || "HDFC Bank",
-      accountNumberMasked: accountLast4 ? `XX${accountLast4}` : undefined,
-      currentBalancePaise: 0,
-      currency: "INR",
-      linkedVia: "manual",
-    })
-    userAccounts.push(newAcc)
-    return newAcc._id as mongoose.Types.ObjectId
-  }
-
-  // Save transactions
-  const inserted = []
-  for (const item of newTransactions) {
-    const accountId = await resolveAccount(
-      item.accountNumberMasked?.replace(/\D/g, "").slice(-4),
-      item.bank
-    )
-
-    const txn = await Transaction.create({
-      userId: userOid,
-      accountId,
-      amountPaise: item.amountPaise,
-      currency: "INR",
-      type: item.type,
-      occurredAt: item.occurredAt,
-      description: item.description,
-      merchant: item.merchant,
-      category: item.category,
-      subtype: item.subtype,
-      cardLast4: item.cardLast4,
-      referenceNumber: item.referenceNumber,
-      accountNumberMasked: item.accountNumberMasked,
-      payeeKey: item.payeeKey,
-      payeeType: item.payeeType,
-      source: "email_sync",
-      needsReview: item.needsReview ?? false,
-      rawData: item.rawData,
-    })
-
-    const delta = item.type === "credit" ? item.amountPaise : -item.amountPaise
-    await Account.findByIdAndUpdate(accountId, { $inc: { currentBalancePaise: delta } })
-
-    inserted.push(txn)
-  }
-
-  // Best-effort pair matching for credit card bill payments within 5-day window
-  await linkMatchingCardBillPaymentsInDB(userOid, inserted, Transaction)
-
-  const needsReviewCount = inserted.filter((t) => t.needsReview).length
+  // Account resolution & save transactions
+  const { inserted, batchId } = await persistSyncedTransactions({
+    userId,
+    items: newTransactions,
+    source: "email_sync",
+  })
 
   return NextResponse.json({
     syncedCount: inserted.length,
     skippedCount: duplicateCount,
     unparseableCount,
-    needsReviewCount,
     transactions: inserted,
+    batchId,
     message: `Successfully synced ${inserted.length} transactions from email`,
   })
 })

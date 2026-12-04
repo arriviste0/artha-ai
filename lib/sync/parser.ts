@@ -1,6 +1,12 @@
 import { z } from "zod"
-import { isOtpMessage } from "./config"
-import { TRANSACTION_PATTERNS } from "./patterns"
+import { isOtpMessage, isNonTransactionAlert, isVoucherOrCouponAlert } from "./config"
+import {
+  TRANSACTION_PATTERNS,
+  IST_OFFSET_MS,
+  detectInstrumentType,
+  detectBankName,
+  type SyncInstrumentType,
+} from "./patterns"
 import { aiGenerate } from "@/lib/ai/provider"
 import {
   ALLOWED_CATEGORIES,
@@ -8,7 +14,6 @@ import {
   guardCategoryDirection,
 } from "@/lib/categorization/categories"
 import { runCategorizationPipeline } from "@/lib/categorization/pipeline"
-
 import {
   detectCardBillPayment,
   extractAccountLast4,
@@ -32,11 +37,19 @@ export interface ParsedSyncTransaction {
   accountNumberMasked?: string
   referenceNumber?: string
   bank?: string
+  instrumentType?: SyncInstrumentType
   source: "email_sync" | "sms_sync"
   payeeKey?: string
   payeeType?: "business" | "person" | "unknown"
   needsReview?: boolean
   rawData?: Record<string, unknown>
+}
+
+function isSuspiciousVoucherMerchant(merchant?: string): boolean {
+  if (!merchant) return false
+  return /\b(voucher|e-?voucher|coupon|promo\s*code|discount\s*code|gift\s*card|reward\s*points?)\b/i.test(
+    merchant
+  )
 }
 
 /**
@@ -104,9 +117,6 @@ const llmResponseSchema = z.object({
   amount: z.number().positive().optional(),
   type: z.enum(["credit", "debit"]).optional(),
   merchant: z.string().optional(),
-  category: z.string().optional(),
-  subtype: z.string().optional(),
-  cardLast4: z.string().optional(),
   occurredAt: z.string().optional(),
   accountLast4: z.string().optional(),
   referenceNumber: z.string().optional(),
@@ -116,32 +126,27 @@ const llmResponseSchema = z.object({
 /**
  * Fallback LLM parser if regex parsing fails.
  * Guarantees strict JSON output and ignores OTP / non-transactions.
- * Masks card numbers and phone numbers to last 4 digits before sending.
  */
 async function parseWithLLM(text: string): Promise<ParsedSyncTransaction | null> {
-  const maskedText = maskSensitiveData(text)
   const prompt = `You are a financial transaction alert parser for Indian banks (HDFC, ICICI, SBI, Axis, etc.).
 Extract structured transaction details from the given email snippet or SMS alert.
 
 Rules:
-1. If this message is an OTP, verification code, promotional offer, bill reminder, or NOT a completed debit/credit transaction, return strictly:
+1. If this message is an OTP, verification code, voucher, e-voucher, coupon, promo/discount code, gift card reward, promotional cashback offer, reward points notice, credit card bill/statement due reminder, or NOT a completed money debit/credit transaction, return strictly:
 { "isTransaction": false }
 2. Classify a transaction as a credit card bill payment only when it has explicit bill-settlement language (for example billpay, BBPS, CC/credit-card payment, or payment received toward a card) and represents a bank-account debit or card-account credit. A card number or the words "credit card" alone can describe a normal card purchase, which must remain an expense.
-3. If it is a completed financial transaction:
+3. If it is a completed financial transaction (including bank transfers, UPI, Credit Card spends/refunds, and Debit Card spends/ATM withdrawals):
 - amount: number in INR rupees (e.g. 1250.00)
 - type: "debit" or "credit"
 - merchant: clean merchant name, VPA or payee/payer name (e.g. "Swiggy", "Zomato", "Amazon")
-- category: one of [${ALLOWED_CATEGORIES.join(", ")}]
-- subtype: "card_bill_payment" if credit card bill payment, else omit
-- cardLast4: last 4 digits of card if present
 - occurredAt: ISO 8601 date string. If year is missing, assume current year.
-- accountLast4: last 4 digits of the bank account or card (e.g. "1234")
-- referenceNumber: UPI reference number, UTR, or transaction ID (digits/alphanumeric)
-- bank: bank name if mentioned (e.g. "HDFC Bank")
+- accountLast4: last 4 digits of the bank account, credit card, or debit card (e.g. "1234")
+- referenceNumber: UPI reference number, UTR, auth code, or transaction ID (digits/alphanumeric)
+- bank: bank name if mentioned (e.g. "HDFC Bank", "ICICI Bank", "SBI Card")
 
 Alert text:
 """
-${maskedText.slice(0, 1000)}
+${text.slice(0, 1000)}
 """
 
 Return STRICT JSON only matching this format:
@@ -150,7 +155,6 @@ Return STRICT JSON only matching this format:
   "amount": 100.0,
   "type": "debit",
   "merchant": "Swiggy",
-  "category": "Food & Dining",
   "occurredAt": "2024-10-15T10:00:00Z",
   "accountLast4": "1234",
   "referenceNumber": "428912345678",
@@ -158,13 +162,21 @@ Return STRICT JSON only matching this format:
 }`
 
   try {
-    const raw = await aiGenerate({ prompt, json: true })
+    const raw = await Promise.race([
+      aiGenerate({ prompt, json: true }),
+      new Promise<string>((_, reject) =>
+        setTimeout(() => reject(new Error("LLM parse timeout")), 5000)
+      ),
+    ])
     const parsed = llmResponseSchema.parse(JSON.parse(raw))
     if (!parsed.isTransaction || !parsed.amount || !parsed.type) {
       return null
     }
 
     const merchantName = (parsed.merchant || "Bank Transaction").trim()
+    if (isSuspiciousVoucherMerchant(merchantName) || isVoucherOrCouponAlert(merchantName)) {
+      return null
+    }
     let occurredAt = new Date()
     if (parsed.occurredAt) {
       const parsedDate = new Date(parsed.occurredAt)
@@ -173,49 +185,28 @@ Return STRICT JSON only matching this format:
       }
     }
 
-    // Determine category
-    let finalCategory = "Other"
-    let needsReview = false
-
-    if (parsed.subtype === "card_bill_payment" || parsed.category === "Transfer") {
-      finalCategory = "Transfer"
-    } else if (parsed.category && ALLOWED_CATEGORIES.includes(parsed.category as Category)) {
-      finalCategory = guardCategoryDirection(parsed.category as Category, parsed.type)
-    } else {
-      const pipelineResult = await runCategorizationPipeline({
-        merchant: merchantName,
-        rawText: text,
-        amountRupees: parsed.amount,
-        type: parsed.type,
-        occurredAt,
-      })
-      finalCategory = pipelineResult.category
-    }
-
-    const cardLast4 = parsed.cardLast4 || (parsed.accountLast4?.length === 4 ? parsed.accountLast4 : undefined)
-    const isCardPayment = parsed.subtype === "card_bill_payment"
-    const payeeKey = isCardPayment
-      ? `${parsed.bank?.toLowerCase().replace(/\s+/g, "") || "card"}_${cardLast4 || "unknown"}`
-      : undefined
+    const pipelineResult = await runCategorizationPipeline({
+      merchant: merchantName,
+      rawText: text,
+      amountRupees: parsed.amount,
+      type: parsed.type,
+      occurredAt,
+    })
 
     return {
       amountPaise: Math.round(parsed.amount * 100),
       type: parsed.type,
       merchant: merchantName,
-      description: isCardPayment
-        ? `Credit Card Bill Payment (${parsed.bank || "Card"}${cardLast4 ? ` ••${cardLast4}` : ""})`
-        : `${parsed.type === "credit" ? "Received from" : "Paid to"} ${merchantName}`,
-      category: finalCategory,
-      subtype: parsed.subtype,
-      cardLast4,
+      description: `${parsed.type === "credit" ? "Received from" : "Paid to"} ${pipelineResult.merchantClean || merchantName}`,
+      category: pipelineResult.category,
       occurredAt,
       accountNumberMasked: maskAccountNumber(parsed.accountLast4),
       referenceNumber: parsed.referenceNumber?.trim() || undefined,
-      bank: parsed.bank?.trim() || undefined,
+      bank: parsed.bank?.trim() || detectBankName(text) || undefined,
+      instrumentType: detectInstrumentType(text),
       source: "email_sync", // caller can override
-      payeeKey,
-      payeeType: isCardPayment ? "business" : undefined,
-      needsReview,
+      payeeKey: pipelineResult.payeeKey,
+      payeeType: pipelineResult.payeeType,
     }
   } catch {
     return null
@@ -223,11 +214,57 @@ Return STRICT JSON only matching this format:
 }
 
 /**
+ * Resolves transaction timestamp by reconciling bank alert date and email arrival date.
+ * Indian banking alerts (HDFC, SBI, etc.) operate strictly in IST (UTC+05:30).
+ *
+ * If the email arrived on the same IST calendar day as the alert date, the email timestamp
+ * provides the exact time of day.
+ * If delayed or separate day, combines bank's IST date with email's IST time.
+ */
+export function resolveTransactionTimestamp(
+  extractedDate: Date,
+  hasExplicitTime: boolean,
+  emailDate?: Date
+): Date {
+  if (hasExplicitTime || !emailDate || isNaN(emailDate.getTime())) {
+    return extractedDate
+  }
+
+  // Get IST calendar day for extracted bank date
+  const bankInIST = new Date(extractedDate.getTime() + IST_OFFSET_MS)
+  const bankYear = bankInIST.getUTCFullYear()
+  const bankMonth = bankInIST.getUTCMonth()
+  const bankDay = bankInIST.getUTCDate()
+
+  // Get IST calendar day & time for email date
+  const emailInIST = new Date(emailDate.getTime() + IST_OFFSET_MS)
+  const emailYear = emailInIST.getUTCFullYear()
+  const emailMonth = emailInIST.getUTCMonth()
+  const emailDay = emailInIST.getUTCDate()
+
+  // If the bank alert date matches the email's IST date (standard for real-time alerts),
+  // use the exact email timestamp.
+  if (bankYear === emailYear && bankMonth === emailMonth && bankDay === emailDay) {
+    return emailDate
+  }
+
+  // If bank alert date is different (e.g. delayed email notification),
+  // retain bank's IST calendar date and combine with email's IST time-of-day.
+  const hour = emailInIST.getUTCHours()
+  const min = emailInIST.getUTCMinutes()
+  const sec = emailInIST.getUTCSeconds()
+  const ms = emailInIST.getUTCMilliseconds()
+
+  const utcMs = Date.UTC(bankYear, bankMonth, bankDay, hour, min, sec, ms) - IST_OFFSET_MS
+  return new Date(utcMs)
+}
+
+/**
  * Main parser function:
- * 1. Checks ignore list (OTP, promos, balance-only) -> drops immediately (returns null).
+ * 1. Checks ignore list (OTP, vouchers, coupons, promos, balance-only) -> drops immediately (returns null).
  * 2. Runs generic Credit Card Bill Payment detector.
- * 3. Runs fast regex patterns.
- * 4. Invokes LLM fallback with privacy masking.
+ * 3. Runs fast regex patterns (bank, UPI, credit card, debit card).
+ * 4. Invokes LLM fallback with strict JSON parsing.
  * 5. Routes only evidenced but unparseable transactions to "Needs review".
  */
 export async function parseTransactionAlert(
@@ -235,13 +272,12 @@ export async function parseTransactionAlert(
   source: "email_sync" | "sms_sync",
   emailDate?: Date
 ): Promise<ParsedSyncTransaction | null> {
-  // CRITICAL: Ignore non-transactions (OTP, promos, balance inquiries).
-  // Never store or log these messages.
-  if (isIgnoredNonTransaction(text)) {
+  // CRITICAL: Ignore OTP, failed payment, voucher/coupon, and non-transaction messages completely.
+  if (isOtpMessage(text) || isNonTransactionAlert(text) || isIgnoredNonTransaction(text)) {
     return null
   }
 
-  // 1. Generic Credit Card Bill Payment Detector (Part 2)
+  // 1. Generic Credit Card Bill Payment Detector
   const cardBill = detectCardBillPayment(text)
   if (cardBill.isCardBillPayment) {
     const tokens = extractStatementTokens(text)
@@ -266,6 +302,7 @@ export async function parseTransactionAlert(
         referenceNumber: tokens.refNo,
         accountNumberMasked: maskAccountNumber(accountDigits),
         bank: issuer !== "unknown" ? issuer : undefined,
+        instrumentType: direction === "credit" ? "credit_card" : "bank_account",
         source,
         payeeKey,
         payeeType: "business",
@@ -281,24 +318,17 @@ export async function parseTransactionAlert(
       const extracted = pattern.extract(match)
       if (extracted && extracted.amountRupees && extracted.amountRupees > 0 && extracted.type) {
         const merchant = extracted.merchant || "Bank Transaction"
-        let occurredAt = extracted.occurredAt ?? emailDate ?? new Date()
-        if (extracted.occurredAt && emailDate) {
-          // If the regex extracted a date with midnight UTC (no time of day in text),
-          // adopt the hour/minute/second from emailDate so timestamps are accurate and distinct
-          if (
-            extracted.occurredAt.getUTCHours() === 0 &&
-            extracted.occurredAt.getUTCMinutes() === 0 &&
-            extracted.occurredAt.getUTCSeconds() === 0
-          ) {
-            occurredAt = new Date(extracted.occurredAt)
-            occurredAt.setUTCHours(
-              emailDate.getUTCHours(),
-              emailDate.getUTCMinutes(),
-              emailDate.getUTCSeconds(),
-              emailDate.getUTCMilliseconds()
-            )
-          }
+        if (isSuspiciousVoucherMerchant(merchant) || isVoucherOrCouponAlert(merchant)) {
+          return null
         }
+        const hasExplicitTime = Boolean(
+          extracted.hasExplicitTime ??
+            (extracted.occurredAt as { hasExplicitTime?: boolean } | undefined)?.hasExplicitTime
+        )
+        const occurredAt = extracted.occurredAt
+          ? resolveTransactionTimestamp(extracted.occurredAt, hasExplicitTime, emailDate)
+          : (emailDate ?? new Date())
+
         const pipelineResult = await runCategorizationPipeline({
           merchant,
           rawText: text,
@@ -307,16 +337,22 @@ export async function parseTransactionAlert(
           occurredAt,
         })
 
+        const displayName =
+          merchant && merchant !== "Bank Transaction" && merchant !== "Bank Transfer"
+            ? merchant
+            : (pipelineResult.merchantClean || merchant)
+
         return {
           amountPaise: Math.round(extracted.amountRupees * 100),
           type: extracted.type,
           merchant,
-          description: `${extracted.type === "credit" ? "Received from" : "Paid to"} ${pipelineResult.merchantClean || merchant}`,
+          description: `${extracted.type === "credit" ? "Received from" : "Paid to"} ${displayName}`,
           category: pipelineResult.category,
           occurredAt,
           accountNumberMasked: maskAccountNumber(extracted.accountLast4),
           referenceNumber: extracted.referenceNumber?.trim() || undefined,
-          bank: extracted.bank || undefined,
+          bank: extracted.bank || detectBankName(text) || undefined,
+          instrumentType: extracted.instrumentType || detectInstrumentType(text),
           source,
           payeeKey: pipelineResult.payeeKey,
           payeeType: pipelineResult.payeeType,
@@ -325,8 +361,10 @@ export async function parseTransactionAlert(
     }
   }
 
-  // 3. Fallback to LLM if financial indicators are present
+  // 3. Fallback to LLM if financial indicators or monetary markers are present
+  const hasCurrencyAmount = /(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d{1,2})?/i.test(text)
   if (
+    hasCurrencyAmount ||
     /\b(debited|credited|spent|paid|payment|transferred|withdrawn|received|deposit|debit|credit|billpay|bbps|auto\s*pay|nach|e[-\s]?mandate)\b/i.test(
       text
     )
@@ -336,6 +374,8 @@ export async function parseTransactionAlert(
       llmResult.source = source
       if (emailDate && (!llmResult.occurredAt || isNaN(llmResult.occurredAt.getTime()))) {
         llmResult.occurredAt = emailDate
+      } else if (llmResult.occurredAt && emailDate) {
+        llmResult.occurredAt = resolveTransactionTimestamp(llmResult.occurredAt, false, emailDate)
       }
       return llmResult
     }
@@ -345,12 +385,16 @@ export async function parseTransactionAlert(
   // This prevents newsletters and account notices that slipped through Gmail search
   // from becoming zero-value or false transactions.
   const extractedTokens = extractStatementTokens(text)
-  const fallbackAmount = extractedTokens.amount && extractedTokens.amount > 0 ? extractedTokens.amount : parseGenericAmount(text)
+  const fallbackAmount =
+    extractedTokens.amount && extractedTokens.amount > 0
+      ? extractedTokens.amount
+      : parseGenericAmount(text)
   if (!hasFallbackTransactionEvidence(text, fallbackAmount)) {
     return null
   }
 
-  const isCredit = /\b(credited|credit|received|cr)\b/i.test(text)
+  const isDebit = /\b(debited|spent|paid|withdrawn|debit)\b/i.test(text)
+  const isCredit = !isDebit && /\b(credited|received|cr)\b|\bcredit\b(?!\s*card)/i.test(text)
   const maskedText = maskSensitiveData(text)
 
   return {
@@ -358,11 +402,13 @@ export async function parseTransactionAlert(
     type: isCredit ? "credit" : "debit",
     merchant: "Unrecognized Transaction",
     description: maskedText.slice(0, 150),
-    category: "Other",
+    category: guardCategoryDirection("Other", isCredit ? "credit" : "debit"),
     occurredAt: extractedTokens.date || emailDate || new Date(),
     referenceNumber: extractedTokens.refNo,
+    instrumentType: detectInstrumentType(text),
     source,
     needsReview: true,
     rawData: { rawText: maskedText, reason: "needs_review" },
   }
 }
+

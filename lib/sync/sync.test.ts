@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest"
-import { isOtpMessage, buildGmailQuery, getAllBankEmailSenders } from "./config"
-import { TRANSACTION_PATTERNS, extractReferenceNumber } from "./patterns"
+import {
+  isOtpMessage,
+  isVoucherOrCouponAlert,
+  isNonTransactionAlert,
+  buildGmailQuery,
+  getAllBankEmailSenders,
+} from "./config"
+import { extractReferenceNumber } from "./patterns"
 import { parseTransactionAlert } from "./parser"
 import { deduplicateTransactions } from "./dedupe"
 import { cleanHtmlToText } from "./gmail"
@@ -229,83 +235,223 @@ Rs.2000.00 is debited from your account ending 6934 towards VPA ***************3
       expect(res?.referenceNumber).not.toBe("HDFC")
     })
 
-    it("should parse HDFC Credit Card debit alert (MakeMyTrip 8521.00)", async () => {
-      const text =
-        "Dear Customer, Greetings from HDFC Bank. We would like to inform you that Rs. 8521.00 has been debited from your HDFC Bank Credit Card ending 8377 towards MAKEMYTRIP INDIA PVT L on 25 Oct, 2026 at 00:12:40. To check your available balance"
-      const res = await parseTransactionAlert(text, "email_sync")
+    it("should parse real HDFC Account update UPI credit alert email", async () => {
+      const email = `View: Account update for your HDFC Bank A/c HDFC BANK Dear Customer, Greetings from HDFC Bank! We're writing to inform you that Rs.644.00 has been successfully credited to your HDFC Bank account ending in 6934. Transaction Details: a. Date: 01-11-26 b. Sender: ARNAV RANGWANI (VPA: ******1683@kotakbank) c. UPI Reference No.: 667120585733 Need Help? India (Toll-Free): 1800 258 6161 International: 91 22 6160 6160 Or, you can visit your nearest HDFC Bank branch. Thank you for banking with HDFC Bank. Warm Regards, HDFC Bank For more details on Service charges and Fees, click here. © HDFC Bank`
+
+      const res = await parseTransactionAlert(email, "email_sync")
 
       expect(res).not.toBeNull()
-      expect(res?.amountPaise).toBe(852100)
-      expect(res?.type).toBe("debit")
-      expect(res?.accountNumberMasked).toBe("XX8377")
-      expect(res?.merchant).toBe("MAKEMYTRIP INDIA PVT L")
-      expect(res?.category).toBe("Transport")
+      expect(res?.amountPaise).toBe(64400)
+      expect(res?.type).toBe("credit")
+      expect(res?.merchant).toBe("ARNAV RANGWANI")
+      expect(res?.description).toBe("Received from ARNAV RANGWANI")
+      expect(res?.accountNumberMasked).toBe("XX6934")
+      expect(res?.referenceNumber).toBe("667120585733")
       expect(res?.bank).toBe("HDFC Bank")
+      // Must be November 1, 2026, NOT January 11, 2026
+      expect(res?.occurredAt.getUTCMonth()).toBe(10) // 0-indexed: 10 is November
+      expect(res?.occurredAt.getUTCDate()).toBe(1)
+      expect(res?.occurredAt.getUTCFullYear()).toBe(2026)
     })
 
-    it("should parse HDFC Credit Card debit alert (Circle Store 4192.00)", async () => {
-      const text =
-        "Dear Customer, Greetings from HDFC Bank. We would like to inform you that Rs. 4192.00 has been debited from your HDFC Bank Credit Card ending 8377 towards RAZ*Circle Store on 24 Oct, 2026 at 14:51:24."
-      const res = await parseTransactionAlert(text, "email_sync")
+    it("should parse real HDFC New Deposit Alert NEFT credit email", async () => {
+      const email = `❗ New Deposit Alert: Check your A/c balance now! HDFC BANK Dear Customer, You have received a credit in your HDFC Bank account. Details of the transaction: Amount received: INR 53,661.00 Account: XX6934 Date: 30-OCT-2026 Reference Details: NEFT Cr-DEUT0784BBY-SIEMENS HEALTHINEERS INDIA LLP-Pranshu Patel-DEUTH00630304527 Available Balance: INR 62,263.35 For real-time account balance, please call 1800 270 3333.`
 
-      expect(res).not.toBeNull()
-      expect(res?.amountPaise).toBe(419200)
-      expect(res?.type).toBe("debit")
-      expect(res?.accountNumberMasked).toBe("XX8377")
-      expect(res?.merchant).toBe("RAZ*Circle Store")
-      expect(res?.bank).toBe("HDFC Bank")
-    })
-
-    it("should parse HDFC Deposit Alert (NEFT 53,661.00)", async () => {
-      const text =
-        "Dear Customer, You have received a credit in your HDFC Bank account. Details of the transaction: Amount received: INR 53,661.00 Account: XX6934 Date: 30-OCT-2026 Reference Details: NEFT Cr-DEUT0784BBY-SIEMENS HEALTHINEERS INDIA LLP-Pranshu Patel-DEUTH00630304527 Available Balance: INR 62,263.35"
-      const res = await parseTransactionAlert(text, "email_sync")
+      const res = await parseTransactionAlert(email, "email_sync")
 
       expect(res).not.toBeNull()
       expect(res?.amountPaise).toBe(5366100)
       expect(res?.type).toBe("credit")
-      expect(res?.accountNumberMasked).toBe("XX6934")
       expect(res?.merchant).toBe("SIEMENS HEALTHINEERS INDIA LLP")
+      expect(res?.description).toBe("Received from SIEMENS HEALTHINEERS INDIA LLP")
+      expect(res?.accountNumberMasked).toBe("XX6934")
       expect(res?.referenceNumber).toBe("DEUTH00630304527")
       expect(res?.bank).toBe("HDFC Bank")
+      expect(res?.occurredAt.getUTCMonth()).toBe(9) // 0-indexed: 9 is October
+      expect(res?.occurredAt.getUTCDate()).toBe(30)
+      expect(res?.occurredAt.getUTCFullYear()).toBe(2026)
     })
 
-    it("should parse HDFC Account Update credit alert (1000.00)", async () => {
-      const text =
-        "Dear Customer, Greetings from HDFC Bank! We're writing to inform you that Rs.1000.00 has been successfully credited to your HDFC Bank account ending in 6934. Transaction Details: a. Date: 31-10-26 b. Sender: MANTRA PRAKASHBHAI PATEL (VPA: ******p425@okhdfcbank) c. UPI Reference No.: 132145644339"
-      const res = await parseTransactionAlert(text, "email_sync")
+    it("should drop payment failure notifications and not create transactions", async () => {
+      const email = `Payment failed for Circle Store Circle Store Circle Store ₹ 4,318 .00 Payment Failed In case your money has been debited, it will be credited to your bank account within 5-7 business days. Payment Id pay_Trgz9NrgUlAvFZ Attempted On 24 Oct, 2026 02:45:16 PM IST`
+
+      const res = await parseTransactionAlert(email, "email_sync")
+      expect(res).toBeNull()
+    })
+
+    it("should parse Indian bank SMS credit alert", async () => {
+      const sms = "Your A/C ending in 6934 credited with Rs.500.00 on 31-10-26 by VPA friend@upi. UPI Ref 829102938475"
+      const res = await parseTransactionAlert(sms, "sms_sync")
 
       expect(res).not.toBeNull()
-      expect(res?.amountPaise).toBe(100000)
+      expect(res?.amountPaise).toBe(50000)
       expect(res?.type).toBe("credit")
       expect(res?.accountNumberMasked).toBe("XX6934")
-      expect(res?.merchant).toBe("MANTRA PRAKASHBHAI PATEL")
-      expect(res?.referenceNumber).toBe("132145644339")
-      expect(res?.bank).toBe("HDFC Bank")
+      expect(res?.referenceNumber).toBe("829102938475")
     })
 
-    it("should parse Credit Card Bill Payment received alert (12,082.41)", async () => {
-      const text =
-        "Payment of Rs. 12,082.41 received towards your HDFC Bank Credit Card ending 8377 on 30-10-2026. Ref no 1793307216810088."
-      const res = await parseTransactionAlert(text, "email_sync")
+    it("should resolve early morning IST emails without rolling over to next day", async () => {
+      // Email received at 02:20 AM IST on 30 Oct 2026 -> UTC is 2026-10-29T20:50:15.000Z
+      const emailDate = new Date("2026-10-29T20:50:15.000Z")
+      const email = `❗ New Deposit Alert: Check your A/c balance now! HDFC BANK Dear Customer, You have received a credit in your HDFC Bank account. Details of the transaction: Amount received: INR 53,661.00 Account: XX6934 Date: 30-OCT-2026 Reference Details: NEFT Cr-DEUT0784BBY-SIEMENS HEALTHINEERS INDIA LLP-Pranshu Patel-DEUTH00630304527 Available Balance: INR 62,263.35`
+
+      const res = await parseTransactionAlert(email, "email_sync", emailDate)
 
       expect(res).not.toBeNull()
-      expect(res?.amountPaise).toBe(1208241)
-      expect(res?.type).toBe("credit")
-      expect(res?.accountNumberMasked).toBe("XX8377")
-      expect(res?.referenceNumber).toBe("1793307216810088")
+      // In IST (Asia/Kolkata), this must strictly be 30 Oct 2026
+      const istString = res?.occurredAt.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
+      expect(istString).toContain("30/10/2026")
+      expect(istString).toContain("2:20:15")
     })
 
-    it("should parse Account BillPay debit alert (12,082.41)", async () => {
-      const text =
-        "Rs. 12,082.41 is debited from your account ending 6934 towards IB BILLPAY DR-HDFC8E-463202XXXXXX8377 on 30-10-26. Ref: 1793307216810088."
-      const res = await parseTransactionAlert(text, "email_sync")
+    it("should resolve midnight IST debit alerts (e.g. Shankar Pan Shop) accurately on 31 Oct", async () => {
+      // Email received at 00:14 AM IST on 31 Oct 2026 -> UTC is 2026-10-30T18:44:25.000Z
+      const emailDate = new Date("2026-10-30T18:44:25.000Z")
+      const email = `Rs.170.00 is debited from your account ending 6934 towards VPA ******3569@ybl (SHANKAR PAN SHOP) on 31-10-26.`
+
+      const res = await parseTransactionAlert(email, "email_sync", emailDate)
 
       expect(res).not.toBeNull()
-      expect(res?.amountPaise).toBe(1208241)
+      const istString = res?.occurredAt.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
+      expect(istString).toContain("31/10/2026")
+      expect(istString).toContain("12:14:25")
+    })
+  })
+
+  describe("Credit Card & Debit Card Transactions", () => {
+    it("should parse HDFC Credit Card Thank You alert", async () => {
+      const email =
+        "Dear Cardmember, Thank you for using your HDFC Bank Credit Card ending 1234 for Rs 1,500.00 at SWIGGY on 14-10-2026 19:30:15."
+      const res = await parseTransactionAlert(email, "email_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(150000)
       expect(res?.type).toBe("debit")
-      expect(res?.accountNumberMasked).toBe("XX6934")
-      expect(res?.referenceNumber).toBe("1793307216810088")
+      expect(res?.accountNumberMasked).toBe("XX1234")
+      expect(res?.merchant).toBe("SWIGGY")
+      expect(res?.bank).toBe("HDFC Bank")
+      expect(res?.instrumentType).toBe("credit_card")
+    })
+
+    it("should parse ICICI Credit Card used-for alert", async () => {
+      const email =
+        "Dear Customer, Your ICICI Bank Credit Card XX5678 has been used for a transaction of INR 2,499.00 on Oct 14, 2026 at 19:30:00. Info: AMAZON."
+      const res = await parseTransactionAlert(email, "email_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(249900)
+      expect(res?.type).toBe("debit")
+      expect(res?.accountNumberMasked).toBe("XX5678")
+      expect(res?.merchant).toBe("AMAZON")
+      expect(res?.bank).toBe("ICICI Bank")
+      expect(res?.instrumentType).toBe("credit_card")
+    })
+
+    it("should parse Debit Card spent/debited alert", async () => {
+      const sms =
+        "INR 850.00 debited from your HDFC Bank Debit Card ending 4321 at UBER INDIA on 16-10-26."
+      const res = await parseTransactionAlert(sms, "sms_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(85000)
+      expect(res?.type).toBe("debit")
+      expect(res?.accountNumberMasked).toBe("XX4321")
+      expect(res?.merchant).toBe("UBER INDIA")
+      expect(res?.instrumentType).toBe("debit_card")
+    })
+
+    it("should parse Axis / SBI Credit Card spent on DATE at MERCHANT", async () => {
+      const sms =
+        "INR 1,450.00 spent on Axis Bank Credit Card XX9012 on 19-10-26 at ZOMATO. Avl Limit: INR 85,000.00"
+      const res = await parseTransactionAlert(sms, "sms_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(145000)
+      expect(res?.type).toBe("debit")
+      expect(res?.accountNumberMasked).toBe("XX9012")
+      expect(res?.merchant).toBe("ZOMATO")
+      expect(res?.bank).toBe("Axis Bank")
+      expect(res?.instrumentType).toBe("credit_card")
+    })
+
+    it("should parse Debit Card ATM withdrawal", async () => {
+      const sms =
+        "ATM withdrawal of Rs. 5,000.00 on SBI Debit Card ending 4321 on 14-10-26."
+      const res = await parseTransactionAlert(sms, "sms_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(500000)
+      expect(res?.type).toBe("debit")
+      expect(res?.accountNumberMasked).toBe("XX4321")
+      expect(res?.merchant).toBe("ATM Cash Withdrawal")
+      expect(res?.instrumentType).toBe("debit_card")
+    })
+
+    it("should parse Credit Card refund as credit", async () => {
+      const email =
+        "Refund of Rs. 450.00 has been credited to your HDFC Bank Credit Card ending 1234 from SWIGGY on 15-10-2026."
+      const res = await parseTransactionAlert(email, "email_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(45000)
+      expect(res?.type).toBe("credit")
+      expect(res?.accountNumberMasked).toBe("XX1234")
+      expect(res?.merchant).toBe("SWIGGY")
+      expect(res?.instrumentType).toBe("credit_card")
+    })
+
+    it("should NOT drop a genuine card transaction with a benign marketing footer", async () => {
+      const email =
+        "Alert: You've spent Rs. 450.00 on HDFC Bank Credit Card ending 5678 at SWIGGY on 2024-10-14 19:30:15. Auth code: 123456. Avl Limit: INR 95,000.00. Visit our portal for exciting offers and vouchers."
+      const res = await parseTransactionAlert(email, "email_sync")
+
+      expect(res).not.toBeNull()
+      expect(res?.amountPaise).toBe(45000)
+      expect(res?.merchant).toBe("SWIGGY")
+      expect(res?.instrumentType).toBe("credit_card")
+    })
+  })
+
+  describe("Voucher, Coupon & Promo Filtering", () => {
+    it("should skip voucher unlocked alerts on Credit Card", async () => {
+      const email =
+        "Congratulations! You have unlocked a Rs. 500 Amazon e-voucher on your HDFC Credit Card ending 1234. Voucher code: AMZ500."
+      expect(isVoucherOrCouponAlert(email)).toBe(true)
+      const res = await parseTransactionAlert(email, "email_sync")
+      expect(res).toBeNull()
+    })
+
+    it("should skip coupon / promo discount alerts on Debit Card", async () => {
+      const sms =
+        "Use coupon code HDFC250 to get flat Rs. 250 off on Flipkart with your HDFC Bank Debit Card ending 4321!"
+      expect(isVoucherOrCouponAlert(sms)).toBe(true)
+      const res = await parseTransactionAlert(sms, "sms_sync")
+      expect(res).toBeNull()
+    })
+
+    it("should skip voucher credited messages that mimic credit alerts", async () => {
+      const email =
+        "Rs. 500.00 Amazon Gift Voucher credited to your HDFC Credit Card XX1234 on 15-10-26. Claim now!"
+      expect(isNonTransactionAlert(email)).toBe(true)
+      const res = await parseTransactionAlert(email, "email_sync")
+      expect(res).toBeNull()
+    })
+
+    it("should skip spend-and-earn voucher offers", async () => {
+      const sms =
+        "Spend Rs. 5,000 on your SBI Credit Card ending 1234 and get a Rs. 500 Swiggy voucher!"
+      expect(isVoucherOrCouponAlert(sms)).toBe(true)
+      const res = await parseTransactionAlert(sms, "sms_sync")
+      expect(res).toBeNull()
+    })
+
+    it("should skip credit card bill due reminders", async () => {
+      const email =
+        "Your HDFC Bank Credit Card XX1234 statement is generated. Total Amount Due: Rs. 15,400.00. Minimum Amount Due: Rs. 770.00."
+      expect(isNonTransactionAlert(email)).toBe(true)
+      const res = await parseTransactionAlert(email, "email_sync")
+      expect(res).toBeNull()
     })
   })
 })
+

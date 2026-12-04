@@ -30,6 +30,9 @@ export interface TransactionFiltersInput {
   accountId?: string
   search?: string
   needsReview?: boolean
+  timeOfDay?: "all" | "morning" | "afternoon" | "evening" | "night"
+  period?: "all_time" | "today" | "yesterday" | "this_week" | "this_month" | "last_month" | "last_30_days" | "custom"
+  sort?: "desc" | "asc"
   page?: number
   limit?: number
 }

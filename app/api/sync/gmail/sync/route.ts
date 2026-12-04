@@ -1,14 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server"
+import mongoose from "mongoose"
 import { withAuth } from "@/lib/with-auth"
 import { connectDB } from "@/lib/db"
 import SyncConnection from "@/models/sync-connection"
-import Account from "@/models/account"
 import Transaction from "@/models/transaction"
 import { getValidAccessToken, fetchBankEmails } from "@/lib/sync/gmail"
 import { parseTransactionAlert } from "@/lib/sync/parser"
 import { deduplicateTransactions } from "@/lib/sync/dedupe"
 import { linkMatchingCardBillPaymentsInDB } from "@/lib/sync/card-bill-detector"
-import mongoose from "mongoose"
+import { persistSyncedTransactions } from "@/lib/sync/persist"
 
 export const POST = withAuth(async (req: NextRequest, { userId }) => {
   await connectDB()
@@ -51,10 +51,7 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     }
   } else if (body.fromDate) {
     const custom = new Date(body.fromDate)
-    if (!isNaN(custom.getTime())) {
-      custom.setUTCHours(0, 0, 0, 0)
-      fromDate = custom
-    }
+    if (!isNaN(custom.getTime())) fromDate = custom
   } else if (connection.lastSyncedAt) {
     // 7-day safety buffer ensures boundary or delayed bank emails are never missed
     fromDate = new Date(connection.lastSyncedAt.getTime() - 7 * 24 * 60 * 60 * 1000)
@@ -103,16 +100,12 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     })
   }
 
-  // 2. Parse emails (Regex first, LLM fallback, strictly ignoring OTPs)
+  // 2. Parse emails (Regex first, LLM fallback, strictly ignoring OTPs, vouchers & coupons)
   // "Since latest" is exclusive, so its boundary transaction is never re-imported.
   const parsedCandidates = []
   let unparseableCount = 0
 
   for (const email of emails) {
-    if (email.date && email.date.getTime() < fromDate.getTime()) {
-      continue // Ignore any email before the requested fromDate
-    }
-
     const parsed = await parseTransactionAlert(email.bodyText, "email_sync", email.date)
     if (parsed) {
       if (parsed.occurredAt) {
@@ -147,81 +140,24 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     })
   }
 
-  // 4. Resolve user account to link transactions to
-  const userOid = new mongoose.Types.ObjectId(userId)
-  const userAccounts = await Account.find({ userId: userOid, isActive: true })
+  // 4 & 5. Resolve accounts, store parsed transactions, and record undoable sync batch
+  const previousLastSyncedAt = connection.lastSyncedAt ?? null
+  const newLastSyncedAt = new Date()
 
-  // Helper to find or create an account for a transaction
-  async function resolveAccount(accountLast4?: string, bankName?: string): Promise<mongoose.Types.ObjectId> {
-    if (accountLast4 && userAccounts.length > 0) {
-      const matched = userAccounts.find(
-        (a) => a.accountNumberMasked && a.accountNumberMasked.endsWith(accountLast4)
-      )
-      if (matched) return matched._id as mongoose.Types.ObjectId
-    }
-
-    if (userAccounts.length > 0) {
-      return userAccounts[0]._id as mongoose.Types.ObjectId
-    }
-
-    // If user has no account yet, create one automatically
-    const newAcc = await Account.create({
-      userId: userOid,
-      name: `${bankName || "HDFC Bank"} (••${accountLast4 || "0000"})`,
-      type: "savings",
-      institution: bankName || "HDFC Bank",
-      accountNumberMasked: accountLast4 ? `XX${accountLast4}` : undefined,
-      currentBalancePaise: 0,
-      currency: "INR",
-      linkedVia: "manual",
-    })
-    userAccounts.push(newAcc)
-    return newAcc._id as mongoose.Types.ObjectId
-  }
-
-  // 5. Store parsed transactions (Store ONLY parsed fields, never full email bodies!)
-  const inserted = []
-  for (const item of newTransactions) {
-    const accountId = await resolveAccount(
-      item.accountNumberMasked?.replace(/\D/g, "").slice(-4),
-      item.bank
-    )
-
-    const txn = await Transaction.create({
-      userId: userOid,
-      accountId,
-      amountPaise: item.amountPaise,
-      currency: "INR",
-      type: item.type,
-      occurredAt: item.occurredAt,
-      description: item.description,
-      merchant: item.merchant,
-      category: item.category,
-      subtype: item.subtype,
-      cardLast4: item.cardLast4,
-      referenceNumber: item.referenceNumber,
-      accountNumberMasked: item.accountNumberMasked,
-      payeeKey: item.payeeKey,
-      payeeType: item.payeeType,
-      source: "email_sync",
-      needsReview: item.needsReview ?? false,
-      rawData: item.rawData,
-    })
-
-    // Update account balance
-    const delta = item.type === "credit" ? item.amountPaise : -item.amountPaise
-    await Account.findByIdAndUpdate(accountId, { $inc: { currentBalancePaise: delta } })
-
-    inserted.push(txn)
-  }
+  const { inserted, batchId } = await persistSyncedTransactions({
+    userId,
+    items: newTransactions,
+    source: "email_sync",
+    previousLastSyncedAt,
+    newLastSyncedAt,
+  })
 
   // 6. Best-effort pair matching for credit card bill payments within 5-day window
-  await linkMatchingCardBillPaymentsInDB(userOid, inserted, Transaction)
-
+  await linkMatchingCardBillPaymentsInDB(new mongoose.Types.ObjectId(userId), inserted, Transaction)
   const needsReviewCount = inserted.filter((t) => t.needsReview).length
 
   // 7. Update lastSyncedAt cursor
-  connection.lastSyncedAt = new Date()
+  connection.lastSyncedAt = newLastSyncedAt
   await connection.save()
 
   return NextResponse.json({
@@ -232,5 +168,6 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     needsReviewCount,
     syncedFromLatest: Boolean(latestTransactionDate),
     transactions: inserted,
+    batchId,
   })
 })
