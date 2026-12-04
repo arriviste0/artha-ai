@@ -86,7 +86,6 @@ function maskAccountNumber(last4?: string): string | undefined {
  * common format for otherwise unparseable SMS messages.
  */
 function hasFallbackTransactionEvidence(text: string, amount: number): boolean {
-  // An alert without a monetary amount cannot become a financial record.
   if (amount <= 0) return false
 
   if (/\b(?:debited|credited|spent|withdrawn|transferred|deposited|deposit)\b/i.test(text)) {
@@ -97,8 +96,6 @@ function hasFallbackTransactionEvidence(text: string, amount: number): boolean {
     return true
   }
 
-  // A completed AutoPay/NACH/mandate charge is a real debit even when the
-  // bank's wording is too unusual for the structured patterns above.
   if (
     /\b(?:auto\s*pay|nach|e[-\s]?mandate)\b/i.test(text) &&
     /\b(?:successful(?:ly)?|processed|completed|executed|paid|debited)\b/i.test(text)
@@ -323,7 +320,7 @@ export async function parseTransactionAlert(
         }
         const hasExplicitTime = Boolean(
           extracted.hasExplicitTime ??
-            (extracted.occurredAt as { hasExplicitTime?: boolean } | undefined)?.hasExplicitTime
+          (extracted.occurredAt as { hasExplicitTime?: boolean } | undefined)?.hasExplicitTime
         )
         const occurredAt = extracted.occurredAt
           ? resolveTransactionTimestamp(extracted.occurredAt, hasExplicitTime, emailDate)

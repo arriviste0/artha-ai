@@ -3,9 +3,9 @@ import mongoose from "mongoose"
 import { withAuth } from "@/lib/with-auth"
 import { connectDB } from "@/lib/db"
 import Transaction from "@/models/transaction"
-import Budget from "@/models/budget"
 import AuditLog from "@/models/audit-log"
 import PayeeProfile from "@/models/payee-profile"
+import { clearPayeeConfirmRedoStack } from "@/lib/categorization/confirm-history"
 
 export const POST = withAuth(async (req: NextRequest, { userId }) => {
   await connectDB()
@@ -74,8 +74,27 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     }
   }
 
+  // Snapshot existing payee profiles before updating
+  const payeeItems = Array.from(payeeMap.values())
+  const existingProfiles = await Promise.all(
+    payeeItems.map((item) =>
+      PayeeProfile.findOne({
+        userId: userObjectId,
+        payeeKey: item.payeeKey,
+        direction: item.direction,
+      }).lean()
+    )
+  )
+
+  const payeeBeforeSnapshots = payeeItems.map((item, idx) => ({
+    payeeKey: item.payeeKey,
+    direction: item.direction,
+    previousUserConfirmedCategory: existingProfiles[idx]?.userConfirmedCategory ?? null,
+    previousLocked: Boolean(existingProfiles[idx]?.locked),
+  }))
+
   // 3. Upsert PayeeProfiles so future transactions from these payees are auto-categorized
-  const profilePromises = Array.from(payeeMap.values()).map(async (item) => {
+  const profilePromises = payeeItems.map(async (item) => {
     return PayeeProfile.findOneAndUpdate(
       { userId: userObjectId, payeeKey: item.payeeKey, direction: item.direction },
       {
@@ -100,11 +119,21 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     ),
   ])
 
-  // 5. Audit log with undo snapshot
+  await clearPayeeConfirmRedoStack(userId)
+
+  // 5. Audit log with undo + redo snapshot
   const snapshot = txns.map((t) => ({
     transactionId: t._id.toString(),
     previousCategory: t.category,
     previousBudgetId: t.budgetId ? t.budgetId.toString() : null,
+    previousCategoryConfirmedByUser: Boolean(t.categoryConfirmedByUser),
+    previousNeedsReview: Boolean(t.needsReview),
+  }))
+
+  const afterSnapshot = txns.map((t) => ({
+    transactionId: t._id.toString(),
+    category: t.category,
+    budgetId: t.budgetId ? t.budgetId.toString() : null,
   }))
 
   const log = await AuditLog.create({
@@ -112,8 +141,17 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     entity: "PayeeProfile",
     entityId: userObjectId,
     action: "bulk_recategorize",
-    before: { snapshot },
-    after: { confirmedCount: txns.length, payeesUpdated: payeeMap.size },
+    before: { snapshot, payeeProfiles: payeeBeforeSnapshots },
+    after: {
+      confirmedCount: txns.length,
+      payeesUpdated: payeeMap.size,
+      snapshot: afterSnapshot,
+      payeeUpdates: payeeItems.map((p) => ({
+        payeeKey: p.payeeKey,
+        direction: p.direction,
+        category: p.category,
+      })),
+    },
   })
 
   return NextResponse.json({

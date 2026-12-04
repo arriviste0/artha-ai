@@ -6,6 +6,7 @@ export type AuditAction =
   | "delete"
   | "bulk_recategorize"
   | "bulk_recategorize_undone"
+  | "bulk_recategorize_cleared"
   | "sync_batch"
   | "sync_batch_undone"
   | "sync_batch_cleared"
@@ -33,6 +34,7 @@ const AuditLogSchema = new Schema<IAuditLog>(
         "delete",
         "bulk_recategorize",
         "bulk_recategorize_undone",
+        "bulk_recategorize_cleared",
         "sync_batch",
         "sync_batch_undone",
         "sync_batch_cleared",

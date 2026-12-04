@@ -6,7 +6,8 @@ import Transaction from "@/models/transaction"
 import Budget from "@/models/budget"
 import AuditLog from "@/models/audit-log"
 import PayeeProfile from "@/models/payee-profile"
-import { guardCategoryDirection, isValidCategoryForType } from "@/lib/categorization/categories"
+import { isValidCategoryForType } from "@/lib/categorization/categories"
+import { clearPayeeConfirmRedoStack } from "@/lib/categorization/confirm-history"
 
 export const POST = withAuth(async (req: NextRequest, { userId }) => {
   const body = (await req.json()) as {
@@ -14,9 +15,10 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
     direction?: "credit" | "debit"
     category?: string
     applyToPast?: boolean
+    transactionId?: string
   }
 
-  const { payeeKey, direction = "debit", category, applyToPast = true } = body
+  const { payeeKey, direction = "debit", category, applyToPast = true, transactionId } = body
 
   if (!payeeKey || !category) {
     return NextResponse.json({ error: "payeeKey and category are required" }, { status: 400 })
@@ -32,8 +34,14 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
   await connectDB()
   const userObjectId = new mongoose.Types.ObjectId(userId)
 
+  const existingProfile = await PayeeProfile.findOne({
+    userId: userObjectId,
+    payeeKey,
+    direction,
+  }).lean()
+
   // 1. Update PayeeProfile
-  const profile = await PayeeProfile.findOneAndUpdate(
+  await PayeeProfile.findOneAndUpdate(
     { userId: userObjectId, payeeKey, direction },
     {
       userConfirmedCategory: category,
@@ -49,31 +57,44 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
   let updatedCount = 0
   let undoLogId: string | null = null
 
-  // 2. Re-categorise all past transactions from this payee
+  // 2. Re-categorise all past transactions from this payee (or fallback to transactionId)
   if (applyToPast) {
-    const pastTxns = await Transaction.find({
-      userId: userObjectId,
-      payeeKey,
-      type: direction,
-    }).lean()
+    const matchFilter: Record<string, unknown> =
+      transactionId && mongoose.Types.ObjectId.isValid(transactionId)
+        ? {
+            userId: userObjectId,
+            $or: [
+              { payeeKey, type: direction },
+              { _id: new mongoose.Types.ObjectId(transactionId) },
+            ],
+          }
+        : {
+            userId: userObjectId,
+            payeeKey,
+            type: direction,
+          }
+
+    const pastTxns = await Transaction.find(matchFilter).lean()
 
     if (pastTxns.length > 0) {
-      // Snapshot previous categories for undo
       const snapshot = pastTxns.map((t) => ({
         transactionId: t._id.toString(),
         previousCategory: t.category,
         previousBudgetId: t.budgetId ? t.budgetId.toString() : null,
+        previousCategoryConfirmedByUser: Boolean(t.categoryConfirmedByUser),
+        previousNeedsReview: Boolean(t.needsReview),
       }))
 
-      // Check matching budget for new category
       const matchingBudget = await Budget.findOne({ userId: userObjectId, category })
 
       await Transaction.updateMany(
-        { userId: userObjectId, payeeKey, type: direction },
+        { _id: { $in: pastTxns.map((t) => t._id) } },
         {
           $set: {
             category,
             categoryConfirmedByUser: true,
+            needsReview: false,
+            payeeKey,
             ...(matchingBudget ? { budgetId: matchingBudget._id } : {}),
           },
         }
@@ -81,14 +102,44 @@ export const POST = withAuth(async (req: NextRequest, { userId }) => {
 
       updatedCount = pastTxns.length
 
-      // Save audit log for undo
+      await clearPayeeConfirmRedoStack(userId)
+
+      const afterSnapshot = pastTxns.map((t) => ({
+        transactionId: t._id.toString(),
+        category,
+        budgetId: matchingBudget
+          ? matchingBudget._id.toString()
+          : t.budgetId
+          ? t.budgetId.toString()
+          : null,
+      }))
+
       const log = await AuditLog.create({
         userId,
         entity: "PayeeProfile",
         entityId: payeeKey,
         action: "bulk_recategorize",
-        before: { snapshot, payeeKey, direction, previousCategory: profile?.lastCategory },
-        after: { newCategory: category, updatedCount },
+        before: {
+          snapshot,
+          payeeKey,
+          direction,
+          previousCategory: existingProfile?.userConfirmedCategory ?? null,
+          payeeProfiles: [
+            {
+              payeeKey,
+              direction,
+              previousUserConfirmedCategory: existingProfile?.userConfirmedCategory ?? null,
+              previousLocked: Boolean(existingProfile?.locked),
+            },
+          ],
+        },
+        after: {
+          newCategory: category,
+          updatedCount,
+          confirmedCount: updatedCount,
+          snapshot: afterSnapshot,
+          payeeUpdates: [{ payeeKey, direction, category }],
+        },
       })
 
       undoLogId = (log as unknown as { _id: { toString(): string } })._id.toString()

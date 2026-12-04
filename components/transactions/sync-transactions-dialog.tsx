@@ -211,6 +211,7 @@ export function SyncTransactionsDialog({ open, onOpenChange, onSuccess }: Props)
     qc.invalidateQueries({ queryKey: ["budgets"] })
     qc.invalidateQueries({ queryKey: ["accounts"] })
     qc.invalidateQueries({ queryKey: ["sync-history"] })
+    qc.invalidateQueries({ queryKey: ["payee-history"] })
     qc.invalidateQueries({ queryKey: ["gmail-sync-status"] })
   }
 

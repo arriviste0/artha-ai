@@ -1,33 +1,40 @@
 "use client"
 
-import { useState } from "react"
-import { Check, Edit2, Loader2, Sparkles, Undo2 } from "lucide-react"
+import { useRef, useState } from "react"
+import { Check, Edit2, Loader2, Sparkles, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { toast } from "sonner"
 import type { TransactionDTO } from "@/hooks/use-transactions"
 
 interface PayeeConfirmChipProps {
   transaction: TransactionDTO
+  isCancelled?: boolean
   onOpenEdit?: () => void
-  onConfirmed?: () => void
-  onConfirmAll?: () => void
+  onConfirmed?: (undoId?: string | null) => void
+  onConfirmAll?: (undoId?: string | null) => void
+  onCancel?: () => void
+  onUndone?: () => void
 }
 
 export function PayeeConfirmChip({
   transaction,
+  isCancelled = false,
   onOpenEdit,
   onConfirmed,
   onConfirmAll,
+  onCancel,
+  onUndone,
 }: PayeeConfirmChipProps) {
   const [isConfirming, setIsConfirming] = useState(false)
   const [isConfirmingAll, setIsConfirmingAll] = useState(false)
-  const [isDismissed, setIsDismissed] = useState(false)
+  const [localDismissed, setLocalDismissed] = useState(false)
+  const abortControllerRef = useRef<AbortController | null>(null)
 
   // Only show if not yet confirmed by user and has a recognizable payee/merchant
   const payeeDisplayName = transaction.merchant || transaction.description
   const isConfirmed = transaction.categoryConfirmedByUser
 
-  if (isConfirmed || isDismissed || !payeeDisplayName) {
+  if (isConfirmed || isCancelled || localDismissed || !payeeDisplayName) {
     return null
   }
 
@@ -36,16 +43,20 @@ export function PayeeConfirmChip({
     payeeDisplayName.toLowerCase().replace(/[^a-z0-9]/g, "_").slice(0, 30)
 
   async function handleConfirm() {
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     setIsConfirming(true)
     try {
       const res = await fetch("/api/payees/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           payeeKey,
           direction: transaction.type,
           category: transaction.category,
           applyToPast: true,
+          transactionId: transaction._id,
         }),
       })
 
@@ -54,8 +65,7 @@ export function PayeeConfirmChip({
       }
 
       const data = (await res.json()) as { undoId?: string; updatedCount?: number }
-      setIsDismissed(true)
-      onConfirmed?.()
+      onConfirmed?.(data.undoId)
 
       toast.success(
         `Always using "${transaction.category}" for ${payeeDisplayName}`,
@@ -75,7 +85,8 @@ export function PayeeConfirmChip({
                       body: JSON.stringify({ undoId: data.undoId }),
                     })
                     toast.info("Rule confirmation undone")
-                    setIsDismissed(false)
+                    setLocalDismissed(false)
+                    onUndone?.()
                   } catch {
                     toast.error("Failed to undo")
                   }
@@ -84,45 +95,70 @@ export function PayeeConfirmChip({
             : undefined,
         }
       )
-    } catch {
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        toast.info("Confirmation cancelled")
+        return
+      }
       toast.error("Could not confirm category rule")
     } finally {
+      abortControllerRef.current = null
       setIsConfirming(false)
     }
   }
 
   async function handleConfirmAll() {
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     setIsConfirmingAll(true)
     try {
       const res = await fetch("/api/payees/confirm-all", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
       })
 
       if (!res.ok) {
         throw new Error("Failed to confirm all")
       }
 
-      const data = (await res.json()) as { confirmedCount?: number }
-      setIsDismissed(true)
+      const data = (await res.json()) as { confirmedCount?: number; undoId?: string }
       if (onConfirmAll) {
-        onConfirmAll()
+        onConfirmAll(data.undoId)
       } else if (onConfirmed) {
-        onConfirmed()
+        onConfirmed(data.undoId)
       }
 
       toast.success(
         `All transaction categories confirmed! (${data.confirmedCount || "All"} updated)`
       )
-    } catch {
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        toast.info("Confirm all cancelled")
+        return
+      }
       toast.error("Could not confirm all categories")
     } finally {
+      abortControllerRef.current = null
       setIsConfirmingAll(false)
     }
   }
 
+  function handleCancel() {
+    if (isConfirming || isConfirmingAll) {
+      abortControllerRef.current?.abort()
+      return
+    }
+    if (onCancel) {
+      onCancel()
+    } else {
+      setLocalDismissed(true)
+    }
+    toast.info(`Dismissed confirmation for ${payeeDisplayName}`)
+  }
+
   return (
-    <div className="inline-flex items-center gap-1.5 px-2 py-1 mt-1 text-xs rounded-md bg-primary/10 border border-primary/20 text-foreground transition-all">
+    <div className="inline-flex flex-wrap items-center gap-1.5 px-2 py-1 mt-1 text-xs rounded-md bg-primary/10 border border-primary/20 text-foreground transition-all">
       <Sparkles className="h-3 w-3 text-primary shrink-0" />
       <span className="truncate max-w-[200px] sm:max-w-xs text-muted-foreground">
         Categorised as <strong className="text-foreground font-medium">{transaction.category}</strong>. Always do this for <span className="font-medium text-foreground truncate">{payeeDisplayName}</span>?
@@ -164,12 +200,24 @@ export function PayeeConfirmChip({
           size="sm"
           variant="outline"
           className="h-5 px-1.5 text-[10px] gap-1 text-muted-foreground hover:text-foreground"
+          disabled={isConfirming || isConfirmingAll}
           onClick={() => {
             if (onOpenEdit) onOpenEdit()
           }}
         >
           <Edit2 className="h-2.5 w-2.5" />
           Change
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-5 px-1.5 text-[10px] gap-1 text-muted-foreground hover:text-destructive"
+          onClick={handleCancel}
+          title={isConfirming || isConfirmingAll ? "Cancel confirmation" : "Dismiss confirmation prompt"}
+        >
+          <X className="h-2.5 w-2.5" />
+          Cancel
         </Button>
       </div>
     </div>
